@@ -151,49 +151,7 @@ def render_payment_page() -> str:
     )
 
 
-_TAG_RE = re.compile(r"<[^>]+>")
-_LANG_PATTERN = re.compile(
-    r"\b(Hindi|Tamil|Telugu|Malayalam|English|Kannada|Bengali|Marathi|Punjabi|Gujarati)\b",
-    re.IGNORECASE,
-)
-_LANG_CANON = {
-    "hindi": "Hindi",
-    "tamil": "Tamil",
-    "telugu": "Telugu",
-    "malayalam": "Malayalam",
-    "english": "English",
-    "kannada": "Kannada",
-    "bengali": "Bengali",
-    "marathi": "Marathi",
-    "punjabi": "Punjabi",
-    "gujarati": "Gujarati",
-}
-
-
-def extract_audio_from_caption(caption: str, file_name: str = "") -> str:
-    clean_caption = html.unescape(_TAG_RE.sub(" ", caption or ""))
-    match = re.search(r"🔊\s*(?:Audio\s*[:\-]?\s*)?([^\n\r]+)", clean_caption, re.IGNORECASE)
-    if not match:
-        match = re.search(r"(?:^|\n)\s*Audio\s*[:\-]\s*([^\n\r]+)", clean_caption, re.IGNORECASE)
-    if match:
-        audio = match.group(1).strip(" :|-")
-        audio = re.sub(r"\s+", " ", audio).strip()
-        if audio:
-            return audio[:80]
-
-    # Fallback: detect language tags from the filename
-    found = []
-    for lang in _LANG_PATTERN.findall(file_name or ""):
-        canon = _LANG_CANON.get(lang.lower(), lang)
-        if canon not in found:
-            found.append(canon)
-    if found:
-        return ", ".join(found[:4])
-    if re.search(r"\bdual\s*audio\b", file_name or "", re.IGNORECASE):
-        return "Dual Audio"
-    if re.search(r"\bmulti\s*audio\b", file_name or "", re.IGNORECASE):
-        return "Multi Audio"
-    return ""
+from dreamxbotz.util.audio import extract_audio_from_caption
 
 
 def _doc_get(doc, key, default=None):
@@ -229,11 +187,12 @@ async def search_files(query: str, offset: int = 0) -> dict:
         file_name = _doc_get(file, "file_name", "") or "Unknown"
         file_size = _doc_get(file, "file_size", 0) or 0
         caption = _doc_get(file, "caption", "") or ""
+        stored_audio = _doc_get(file, "audio", "") or ""
         formatted_files.append({
             "id": str(file_id),
             "name": file_name,
             "size": get_size(file_size),
-            "audio": extract_audio_from_caption(caption, file_name),
+            "audio": stored_audio or extract_audio_from_caption(caption, file_name),
         })
 
     if next_offset in ("", None, 0) or not formatted_files:
