@@ -15,7 +15,8 @@ from pyrogram.types import LinkPreviewOptions, InlineKeyboardButton, InlineKeybo
 from dreamxbotz.util.webapp import get_telegram_webapp_url
 from pyrogram import Client, filters, enums, StopPropagation
 from pyrogram.errors import FloodWait, MediaEmpty, UserNotParticipant, ChannelInvalid, PeerIdInvalid, UserIsBlocked, InputUserDeactivated
-from database.ia_filterdb import Media, Media2, get_file_details, unpack_new_file_id, get_bad_files, save_file
+from database.ia_filterdb import Media, Media2, get_file_details, unpack_new_file_id, get_bad_files, save_file, backfill_audio_fields
+from dreamxbotz.util.audio import get_doc_audio, build_delivery_caption
 from database.users_chats_db import db
 from info import (
     LOG_CHANNEL, IMDB_TEMPLATE, IS_VERIFY, TUTORIAL, TUTORIAL_2, TUTORIAL_3, EMOJI_MODE, REACTIONS,
@@ -384,16 +385,10 @@ async def start(client, message):
                     cover = files1.cover
                     size = get_size(files1.file_size)
                     f_caption = files1.caption
+                    audio_info = get_doc_audio(files1)
                     settings = await get_settings(int(grp_id))
                     DREAMX_CAPTION = settings.get('caption', CUSTOM_FILE_CAPTION)
-                    if DREAMX_CAPTION:
-                        try:
-                            f_caption=DREAMX_CAPTION.format(file_name= '' if title is None else title, file_size='' if size is None else size, file_caption='' if f_caption is None else f_caption)
-                        except Exception as e:
-                            logger.warning("Failed to format caption: %s", e)
-                            f_caption = clean_filename(files1.file_name)
-                    if f_caption is None:
-                        f_caption = f"{clean_filename(files1.file_name)}"
+                    f_caption = build_delivery_caption(DREAMX_CAPTION, title, size, f_caption, audio_info)
                     btn = await stream_buttons(message.from_user.id, file_id)
                     if files1.file_type == 'video':
                         msg = await client.send_video(
@@ -462,12 +457,8 @@ async def start(client, message):
                 f_caption = f"<code>{title}</code>"
                 settings = await get_settings(int(grp_id))
                 DREAMX_CAPTION = settings.get('caption', CUSTOM_FILE_CAPTION)
-                if DREAMX_CAPTION:
-                    try:
-                        f_caption=DREAMX_CAPTION.format(file_name= '' if title is None else title, file_size='' if size is None else size, file_caption='')
-                    except Exception as e:
-                        logger.warning("Failed to format caption: %s", e)
-                        f_caption = f"<code>{title}</code>"
+                fallback_audio = get_doc_audio({"file_name": file.file_name, "caption": ""})
+                f_caption = build_delivery_caption(DREAMX_CAPTION, title, size, "", fallback_audio)
                 await msg.edit_caption(f_caption, reply_markup=InlineKeyboardMarkup(btn))
                 k = await msg.reply(script.DEL_MSG.format(get_time(DELETE_TIME)), parse_mode=enums.ParseMode.HTML)
                 await asyncio.sleep(DELETE_TIME)
@@ -486,16 +477,10 @@ async def start(client, message):
         size = get_size(files.file_size)
         cover = files.cover if files.cover else None
         f_caption = files.caption
-        settings = await get_settings(int(grp_id))            
+        audio_info = get_doc_audio(files)
+        settings = await get_settings(int(grp_id))
         DREAMX_CAPTION = settings.get('caption', CUSTOM_FILE_CAPTION)
-        if DREAMX_CAPTION:
-            try:
-                f_caption=DREAMX_CAPTION.format(file_name= '' if title is None else title, file_size='' if size is None else size, file_caption='' if f_caption is None else f_caption)
-            except Exception as e:
-                logger.warning("Failed to format caption: %s", e)
-                f_caption = clean_filename(files.file_name)
-        if f_caption is None:
-            f_caption = clean_filename(files.file_name)
+        f_caption = build_delivery_caption(DREAMX_CAPTION, title, size, f_caption, audio_info)
         btn = await stream_buttons(message.from_user.id, file_id)
         if files.file_type == 'video':
             msg = await client.send_video(
@@ -1089,10 +1074,43 @@ async def save_caption(client, message):
     try:
         caption = message.text.split(" ", 1)[1]
     except Exception:
-        return await message.reply_text("<code>ɢɪᴠᴇ ᴍᴇ ᴀ ᴄᴀᴘᴛɪᴏɴ ᴀʟᴏɴɢ ᴡɪᴛʜ ɪᴛ.\n\nᴇxᴀᴍᴘʟᴇ -\n\nꜰᴏʀ ꜰɪʟᴇ ɴᴀᴍᴇ ꜱᴇɴᴅ <code>{file_name}</code>\nꜰᴏʀ ꜰɪʟᴇ ꜱɪᴢᴇ ꜱᴇɴᴅ <code>{file_size}</code>\n\n<code>/set_caption {file_name}</code></code>")
+        return await message.reply_text("<code>ɢɪᴠᴇ ᴍᴇ ᴀ ᴄᴀᴘᴛɪᴏɴ ᴀʟᴏɴɢ ᴡɪᴛʜ ɪᴛ.\n\nᴇxᴀᴍᴘʟᴇ -\n\nꜰᴏʀ ꜰɪʟᴇ ɴᴀᴍᴇ ꜱᴇɴᴅ <code>{file_name}</code>\nꜰᴏʀ ꜰɪʟᴇ ꜱɪᴢᴇ ꜱᴇɴᴅ <code>{file_size}</code>\nꜰᴏʀ ᴀᴜᴅɪᴏ ʟɪꜱᴛ ꜱᴇɴᴅ <code>{audio}</code>\n\n<code>/set_caption {file_name}\n🔊 {audio}</code></code>")
     await save_group_settings(grp_id, 'caption', caption)
     await message.reply_text(f"ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ ᴄʜᴀɴɢᴇᴅ ᴄᴀᴘᴛɪᴏɴ ꜰᴏʀ {title}\n\nᴄᴀᴘᴛɪᴏɴ - {caption}", link_preview_options=LinkPreviewOptions(is_disabled=True))
     await client.send_message(LOG_CHANNEL, f"#Set_Caption\n\nɢʀᴏᴜᴘ ɴᴀᴍᴇ : {title}\n\nɢʀᴏᴜᴘ ɪᴅ: {grp_id}\nɪɴᴠɪᴛᴇ ʟɪɴᴋ : {invite_link}\n\nᴜᴘᴅᴀᴛᴇᴅ ʙʏ : {message.from_user.username}")
+
+
+@Client.on_message(filters.command("update_audio") & filters.user(ADMINS))
+async def update_audio_backfill(client, message):
+    """Backfill stored audio languages from captions for already-indexed files."""
+    msg = await message.reply_text("⏳ Backfilling audio info from captions for existing files...")
+    last_sent = {"t": 0.0}
+
+    async def _progress(stats):
+        now = asyncio.get_running_loop().time()
+        if now - last_sent["t"] >= 3:
+            last_sent["t"] = now
+            try:
+                await msg.edit_text(
+                    f"⏳ Processing... scanned {stats['scanned']} files, "
+                    f"{stats['with_audio']} with audio info found."
+                )
+            except Exception:
+                pass
+
+    try:
+        stats = await backfill_audio_fields(progress_cb=_progress)
+        await msg.edit_text(
+            f"✅ <b>Audio update complete!</b>\n\n"
+            f"• Total existing files scanned: <b>{stats['scanned']}</b>\n"
+            f"• Files with audio list found: <b>{stats['with_audio']}</b>\n\n"
+            f"Users can now search by language (e.g. <code>tamil</code>, <code>telugu</code>, <code>dude tamil</code>) "
+            f"and the audio list will be shown when sending files.",
+            parse_mode=enums.ParseMode.HTML
+        )
+    except Exception as e:
+        logger.exception("Audio backfill failed: %s", e)
+        await msg.edit_text(f"❌ Audio backfill failed: {e}")
 
 
 @Client.on_message(filters.command(["set_tutorial", "set_tutorial_2", "set_tutorial_3"]))
