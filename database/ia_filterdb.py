@@ -6,7 +6,9 @@ from pyrogram.file_id import FileId
 from typing import Dict, List
 from collections import defaultdict
 from pymongo.errors import DuplicateKeyError
+from pymongo import UpdateOne
 from umongo import Instance, Document, fields
+from dreamxbotz.util.audio import extract_audio_from_caption, build_search_filter
 from motor.motor_asyncio import AsyncIOMotorClient
 from utils import get_settings, save_group_settings, LimitedDict
 from info import (
@@ -54,6 +56,7 @@ class Media(Document):
     file_type = fields.StrField(allow_none=True)
     mime_type = fields.StrField(allow_none=True)
     caption = fields.StrField(allow_none=True)
+    audio = fields.StrField(allow_none=True)
     cover = fields.StrField(allow_none=True)
 
     class Meta:
@@ -71,6 +74,7 @@ class Media2(Document):
     file_type = fields.StrField(allow_none=True)
     mime_type = fields.StrField(allow_none=True)
     caption = fields.StrField(allow_none=True)
+    audio = fields.StrField(allow_none=True)
     cover = fields.StrField(allow_none=True)
 
 
@@ -98,6 +102,22 @@ async def check_db_size(db):
         return 0
 
 
+async def _self_heal_existing_doc(model, doc, audio_text, caption_html):
+    """Backfill audio (and missing caption) on an already-indexed duplicate document."""
+    try:
+        updates = {}
+        existing_audio = getattr(doc, "audio", None)
+        if audio_text and not existing_audio:
+            updates["audio"] = audio_text
+        if caption_html and not getattr(doc, "caption", None):
+            updates["caption"] = caption_html
+        if updates and doc.file_id:
+            await model.collection.update_one({"_id": doc.file_id}, {"$set": updates})
+            _FILE_DETAILS_CACHE.pop(doc.file_id, None)
+    except Exception as e:
+        logger.warning(f"Could not backfill audio on existing doc: {e}")
+
+
 async def save_file(media):
     """Save file in database, with detailed logging."""
     file_id, file_ref = unpack_new_file_id(media.file_id)
@@ -106,6 +126,16 @@ async def save_file(media):
         r"[_\-\.#+$%^&*()!~`,;:\"'?/<>\[\]{}=|\\]", " ", str(media.file_name)
     )
     file_name = re.sub(r"\s+", " ", file_name).strip()
+    raw_caption = getattr(media, "caption", None) or ""
+    raw_caption_str = str(raw_caption)
+    caption_html = None
+    if raw_caption and INDEX_CAPTION:
+        try:
+            caption_html = raw_caption.html if hasattr(raw_caption, "html") else raw_caption_str
+        except Exception:
+            caption_html = raw_caption_str
+    audio_text = extract_audio_from_caption(raw_caption_str, str(media.file_name or ""))
+
     saveMedia = Media
     target_db = "Primary"
     duplicate_filter = {"$or": [{"file_id": file_id}]}
@@ -114,11 +144,13 @@ async def save_file(media):
     try:
         exists = await Media.find_one(duplicate_filter)
         if exists:
+            await _self_heal_existing_doc(Media, exists, audio_text, caption_html)
             logger.info(f"[SKIP] '{file_name}' already in Primary DB.")
             return False, 0
         if MULTIPLE_DB:
             exists = await Media2.find_one(duplicate_filter)
             if exists:
+                await _self_heal_existing_doc(Media2, exists, audio_text, caption_html)
                 logger.info(f"[SKIP] '{file_name}' already in Secondary DB.")
                 return False, 0
     except Exception as e:
@@ -146,7 +178,8 @@ async def save_file(media):
             file_size=media.file_size,
             file_type=media.file_type,
             mime_type=media.mime_type,
-            caption=(media.caption.html if media.caption and INDEX_CAPTION else None),
+            caption=caption_html,
+            audio=audio_text or None,
             cover=cover_to_use if COVERX else None,
         )
     except Exception as e:
@@ -177,35 +210,11 @@ async def get_search_results(chat_id, query, file_type=None, max_results=None, o
             max_results = 10 if settings["max_btn"] else int(MAX_B_TN)
         else:
             max_results = int(MAX_B_TN)
-    if isinstance(query, list):
-        raw_pattern = "|".join(re.escape(q.strip()) for q in query if q and q.strip())
-        if not raw_pattern:
-            return [], None, 0
-        regex = compile_regex(raw_pattern)
-        if USE_CAPTION_FILTER:
-            filter_mongo = {"$or": [{"file_name": regex},{"caption": regex},]}
-        else:
-            filter_mongo = {"file_name": regex}
-    else:
-        query = query.strip()
-        if not query:
-            return [], None, 0
-        if " " in query:
-            words = [re.escape(w) for w in query.split() if w]
-            raw_pattern = (r".*[\s\.\+\-_]".join(words) if words else r".")
-        else:
-            raw_pattern = (r"(\b|[\.\+\-_])" + re.escape(query) + r"(\b|[\.\+\-_])" )
-        try:
-            regex = compile_regex(raw_pattern)
-        except re.error:
-            return [], None, 0
-        if USE_CAPTION_FILTER:
-            filter_mongo = { "$or": [{"file_name": regex}, {"caption": regex},]}
-        else:
-            filter_mongo = {"file_name": regex}
-
-    if file_type:
-        filter_mongo["file_type"] = file_type
+    filter_mongo = build_search_filter(
+        query, use_caption_filter=USE_CAPTION_FILTER, file_type=file_type
+    )
+    if not filter_mongo:
+        return [], None, 0
 
     if ULTRA_FAST_MODE:
         limit = max_results + 1
@@ -248,29 +257,11 @@ async def get_search_results(chat_id, query, file_type=None, max_results=None, o
     return files, next_offset, total_results
 
 async def get_bad_files(query, file_type=None):
-    query = query.strip()
-    if not query:
+    filter_mongo = build_search_filter(
+        query, use_caption_filter=USE_CAPTION_FILTER, file_type=file_type
+    )
+    if not filter_mongo:
         return [], 0
-    if " " not in query:
-        raw_pattern = r"(\b|[\.\+\-_])" + re.escape(query) + r"(\b|[\.\+\-_])"
-    else:
-        raw_pattern = r".*[\s\.\+\-_]".join(map(re.escape, query.split()))
-    try:
-        regex = compile_regex(raw_pattern)
-    except re.error:
-        return [], 0
-    if USE_CAPTION_FILTER:
-        filter_mongo = {
-            "$or": [
-                {"file_name": regex},
-                {"caption": regex}
-            ]
-        }
-    else:
-        filter_mongo = {"file_name": regex}
-
-    if file_type:
-        filter_mongo["file_type"] = file_type
 
     tasks = [
         Media.find(filter_mongo)
@@ -291,6 +282,45 @@ async def get_bad_files(query, file_type=None):
         files = results[0]
     files = files[:300]
     return files, len(files)
+
+async def backfill_audio_fields(batch_size: int = 1000, progress_cb=None) -> dict:
+    """
+    Backfill the 'audio' field on existing documents (from caption / file_name)
+    that were indexed before the audio field existed. Safe to run multiple times.
+    """
+    stats = {"scanned": 0, "updated": 0, "with_audio": 0}
+    models = [Media] + ([Media2] if MULTIPLE_DB and Media2 is not Media else [])
+    query = {"audio": {"$exists": False}}
+
+    for model in models:
+        cursor = model.collection.find(query).batch_size(500)
+        ops = []
+        async for doc in cursor:
+            doc_id = doc.get("_id")
+            if not doc_id:
+                continue
+            audio_text = extract_audio_from_caption(
+                doc.get("caption") or "", doc.get("file_name") or ""
+            )
+            ops.append(UpdateOne({"_id": doc_id}, {"$set": {"audio": audio_text}}))
+            stats["scanned"] += 1
+            if audio_text:
+                stats["with_audio"] += 1
+            if len(ops) >= batch_size:
+                res = await model.collection.bulk_write(ops, ordered=False)
+                stats["updated"] += getattr(res, "modified_count", len(ops)) or len(ops)
+                ops.clear()
+                if progress_cb:
+                    await progress_cb(dict(stats))
+        if ops:
+            res = await model.collection.bulk_write(ops, ordered=False)
+            stats["updated"] += getattr(res, "modified_count", len(ops)) or len(ops)
+            if progress_cb:
+                await progress_cb(dict(stats))
+
+    _FILE_DETAILS_CACHE.clear()
+    return stats
+
 
 _FILE_DETAILS_CACHE = LimitedDict(maxsize=300)
 
